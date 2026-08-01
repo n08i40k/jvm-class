@@ -1,3 +1,11 @@
+//! Zero-copy parser for JVM class files (Java 1.1 - 8, major versions 45-52).
+//!
+//! The entry point is [`Class::parse`]; the returned tree borrows from the
+//! input buffer instead of copying it.
+//!
+//! Everything here follows chapter 4 of
+//! [The Java Virtual Machine Specification, Java SE 8 Edition](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html).
+
 #![allow(dead_code)]
 
 use std::{
@@ -16,11 +24,17 @@ pub use crate::{
 
 mod cursor;
 
+/// Magic number every class file starts with.
 const MAGIC: u32 = 0xCAFE_BABE;
 
+/// Lowest supported major version (Java 1.1).
 const MIN_MAJOR_VERSION: u16 = 45;
+/// Highest supported major version (Java 8).
 const MAX_MAJOR_VERSION: u16 = 52;
 
+/// Index into the [`ConstantPool`], starting at 1.
+///
+/// See [JVMS §4.4](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.4).
 pub type CpIndex = u16;
 
 mod error {
@@ -30,8 +44,10 @@ mod error {
 
     use crate::CpIndex;
 
+    /// Result of any parsing operation in this crate.
     pub type Result<T> = std::result::Result<T, Error>;
 
+    /// Anything that can go wrong while parsing a class file.
     #[derive(Debug)]
     pub enum Error {
         InvalidMagic {
@@ -196,18 +212,24 @@ mod utf8 {
 
     use crate::error::Result;
 
+    /// Borrowed CESU-8 ("modified UTF-8") bytes of a `Utf8` constant.
+    ///
+    /// See [JVMS §4.4.7](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.4.7).
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct Cesu8Bytes<'a>(&'a [u8]);
 
     impl<'a> Cesu8Bytes<'a> {
+        /// Returns the undecoded bytes.
         pub fn as_bytes(&self) -> &'a [u8] {
             self.0
         }
 
+        /// Decodes to a string, borrowing when the bytes are already valid UTF-8.
         pub fn decode(&self) -> Result<Cow<'a, str>> {
             Ok(cesu8::from_java_cesu8(self.0)?)
         }
 
+        /// Decodes to an owned string.
         pub fn decode_owned(&self) -> Result<String> {
             Ok(self.decode()?.into_owned())
         }
@@ -246,6 +268,9 @@ mod utf8 {
     }
 }
 
+/// A parsed class file, borrowing from the bytes it was read from.
+///
+/// See [JVMS §4.1](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.1).
 #[derive(Debug)]
 pub struct Class<'a> {
     pub minor_version: u16,
@@ -261,6 +286,7 @@ pub struct Class<'a> {
 }
 
 impl<'a> Class<'a> {
+    /// Parses a complete class file, rejecting any trailing bytes.
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
         let mut cursor = Cursor::new(bytes);
         let class = Self::try_read(&mut cursor)?;
@@ -274,6 +300,7 @@ impl<'a> Class<'a> {
         Ok(class)
     }
 
+    /// Reads a class file from `cursor`, leaving whatever follows it untouched.
     pub fn try_read(cursor: &mut Cursor<'a>) -> Result<Self> {
         let magic = cursor.read_u32()?;
 
@@ -328,12 +355,14 @@ impl<'a> Class<'a> {
         })
     }
 
+    /// Returns the internal name of this class, e.g. `java/lang/String`.
     pub fn name(&self) -> Result<Cow<'a, str>> {
         let name_index = self.constant_pool.class_name_index(self.this_class)?;
 
         self.constant_pool.str(name_index)
     }
 
+    /// Returns the generic signature from the `Signature` attribute, if present.
     pub fn signature(&self, constant_pool: &ConstantPool<'a>) -> Result<Option<Cow<'a, str>>> {
         let signature_index = match self
             .attributes
@@ -348,6 +377,7 @@ impl<'a> Class<'a> {
         Ok(Some(constant_pool.str(signature_index)?))
     }
 
+    /// Returns the `InnerClasses` attribute entries, if present.
     pub fn inner_classes(&self) -> Result<Option<&Vec<InnerClass>>> {
         for attribute in &self.attributes {
             match attribute {
@@ -360,11 +390,17 @@ impl<'a> Class<'a> {
     }
 }
 
+/// Constant pool of a class file, indexed from 1.
+///
+/// `Long` and `Double` constants take two slots; the second one is unusable.
+///
+/// See [JVMS §4.4](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.4).
 pub struct ConstantPool<'a> {
     slots: Vec<Option<ConstantPoolInfo<'a>>>,
 }
 
 impl<'a> ConstantPool<'a> {
+    /// Reads the whole pool, including the padding slots of wide constants.
     fn try_read(cursor: &mut Cursor<'a>) -> Result<Self> {
         let count = cursor.read_u16()?;
 
@@ -395,14 +431,17 @@ impl<'a> ConstantPool<'a> {
         Ok(Self { slots })
     }
 
+    /// Returns the number of slots, including the reserved slot 0.
     pub fn len(&self) -> usize {
         self.slots.len()
     }
 
+    /// Returns `true` if the pool holds no entries.
     pub fn is_empty(&self) -> bool {
         self.slots.len() <= 1
     }
 
+    /// Iterates over the usable entries together with their indices.
     pub fn iter(&self) -> impl Iterator<Item = (CpIndex, &ConstantPoolInfo<'a>)> {
         self.slots
             .iter()
@@ -410,6 +449,7 @@ impl<'a> ConstantPool<'a> {
             .filter_map(|(index, entry)| Some((index as CpIndex, entry.as_ref()?)))
     }
 
+    /// Returns the entry at `index`.
     pub fn get(&self, index: CpIndex) -> Result<&ConstantPoolInfo<'a>> {
         match self.slots.get(index as usize) {
             Some(Some(entry)) => Ok(entry),
@@ -421,6 +461,7 @@ impl<'a> ConstantPool<'a> {
         }
     }
 
+    /// Returns the name index of the `Class` entry at `index`.
     pub fn class_name_index(&self, index: CpIndex) -> Result<CpIndex> {
         match self.get(index)? {
             ConstantPoolInfo::Class { name_index } => Ok(*name_index),
@@ -428,6 +469,7 @@ impl<'a> ConstantPool<'a> {
         }
     }
 
+    /// Returns the raw bytes of the `Utf8` entry at `index`.
     pub fn utf8(&self, index: CpIndex) -> Result<Cesu8Bytes<'a>> {
         match self.get(index)? {
             ConstantPoolInfo::Utf8 { bytes } => Ok(*bytes),
@@ -435,10 +477,12 @@ impl<'a> ConstantPool<'a> {
         }
     }
 
+    /// Returns the decoded `Utf8` entry at `index`.
     pub fn str(&self, index: CpIndex) -> Result<Cow<'a, str>> {
         self.utf8(index)?.decode()
     }
 
+    /// Returns the name and descriptor indices of the `NameAndType` entry at `index`.
     pub fn name_and_type(&self, index: CpIndex) -> Result<(CpIndex, CpIndex)> {
         match self.get(index)? {
             ConstantPoolInfo::NameAndType {
@@ -449,6 +493,7 @@ impl<'a> ConstantPool<'a> {
         }
     }
 
+    /// Checks that `index` refers to an entry usable as a `ConstantValue`.
     pub fn expect_constant_value(&self, index: CpIndex) -> Result<()> {
         match self.get(index)? {
             ConstantPoolInfo::Integer { .. }
@@ -465,6 +510,7 @@ impl<'a> ConstantPool<'a> {
     }
 }
 
+/// Builds the error for an entry of the wrong kind.
 fn unexpected_entry(index: CpIndex, expected: &'static str, found: &ConstantPoolInfo<'_>) -> Error {
     Error::UnexpectedConstantPoolEntry {
         index,
@@ -479,6 +525,9 @@ impl Debug for ConstantPool<'_> {
     }
 }
 
+/// A single constant pool entry.
+///
+/// See [JVMS §4.4](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.4).
 #[derive(Debug)]
 pub enum ConstantPoolInfo<'a> {
     Utf8 {
@@ -532,6 +581,7 @@ pub enum ConstantPoolInfo<'a> {
 }
 
 impl<'a> ConstantPoolInfo<'a> {
+    /// Reads a tag byte and the entry body that follows it.
     fn try_read(cursor: &mut Cursor<'a>) -> Result<Self> {
         let info = match ConstantPoolTag::try_read(cursor)? {
             ConstantPoolTag::Utf8 => {
@@ -591,6 +641,7 @@ impl<'a> ConstantPoolInfo<'a> {
         Ok(info)
     }
 
+    /// Number of pool slots this entry occupies (2 for `Long` and `Double`).
     pub fn slot_width(&self) -> u16 {
         match self {
             Self::Long { .. } | Self::Double { .. } => 2,
@@ -598,6 +649,7 @@ impl<'a> ConstantPoolInfo<'a> {
         }
     }
 
+    /// Name of this entry's kind, used in error messages.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Utf8 { .. } => "Utf8",
@@ -618,6 +670,9 @@ impl<'a> ConstantPoolInfo<'a> {
     }
 }
 
+/// Tag byte identifying the kind of a [`ConstantPoolInfo`].
+///
+/// See [JVMS §4.4, Table 4.4-A](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ConstantPoolTag {
@@ -664,11 +719,15 @@ impl TryFrom<u8> for ConstantPoolTag {
 }
 
 impl ConstantPoolTag {
+    /// Reads and validates a tag byte.
     pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
         Self::try_from(cursor.read_u8()?)
     }
 }
 
+/// Kind of a `MethodHandle` reference.
+///
+/// See [JVMS §4.4.8](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.4.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ReferenceKind {
@@ -705,12 +764,16 @@ impl TryFrom<u8> for ReferenceKind {
 }
 
 impl ReferenceKind {
+    /// Reads and validates a reference kind byte.
     pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
         Self::try_from(cursor.read_u8()?)
     }
 }
 
 bitflags::bitflags! {
+    /// Access flags of a class.
+    ///
+    /// See [JVMS §4.1, Table 4.1-A](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.1).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct ClassAccessFlags: u16 {
         const PUBLIC = 0x0001;
@@ -733,6 +796,9 @@ mod field {
         error::Result,
     };
 
+    /// A single field of a class.
+    ///
+    /// See [JVMS §4.5](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.5).
     #[derive(Debug)]
     pub struct FieldInfo<'a> {
         pub access_flags: FieldAccessFlags,
@@ -742,6 +808,7 @@ mod field {
     }
 
     impl<'a> FieldInfo<'a> {
+        /// Reads one field, validating its constant pool references.
         pub fn try_read(constant_pool: &ConstantPool<'a>, cursor: &mut Cursor<'a>) -> Result<Self> {
             let access_flags = FieldAccessFlags::from_bits_truncate(cursor.read_u16()?);
 
@@ -759,6 +826,7 @@ mod field {
             })
         }
 
+        /// Returns the generic signature from the `Signature` attribute, if present.
         pub fn signature(&self, constant_pool: &ConstantPool<'a>) -> Result<Option<Cow<'a, str>>> {
             let signature_index = match self
                 .attributes
@@ -773,16 +841,21 @@ mod field {
             Ok(Some(constant_pool.str(signature_index)?))
         }
 
+        /// Returns the field name.
         pub fn name(&self, constant_pool: &ConstantPool<'a>) -> Result<Cow<'a, str>> {
             constant_pool.str(self.name_index)
         }
 
+        /// Returns the field type descriptor.
         pub fn descriptor(&self, constant_pool: &ConstantPool<'a>) -> Result<Cow<'a, str>> {
             constant_pool.str(self.descriptor_index)
         }
     }
 
     bitflags::bitflags! {
+        /// Access flags of a field.
+        ///
+        /// See [JVMS §4.5, Table 4.5-A](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.5).
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub struct FieldAccessFlags: u16 {
             const PUBLIC = 0x0001;
@@ -807,6 +880,9 @@ mod method {
         error::Result,
     };
 
+    /// A single method of a class.
+    ///
+    /// See [JVMS §4.6](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.6).
     #[derive(Debug)]
     pub struct MethodInfo<'a> {
         pub access_flags: MethodAccessFlags,
@@ -816,6 +892,7 @@ mod method {
     }
 
     impl<'a> MethodInfo<'a> {
+        /// Reads one method, validating its constant pool references.
         pub fn try_read(constant_pool: &ConstantPool<'a>, cursor: &mut Cursor<'a>) -> Result<Self> {
             let access_flags = MethodAccessFlags::from_bits_truncate(cursor.read_u16()?);
 
@@ -833,6 +910,7 @@ mod method {
             })
         }
 
+        /// Returns the generic signature from the `Signature` attribute, if present.
         pub fn signature(&self, constant_pool: &ConstantPool<'a>) -> Result<Option<Cow<'a, str>>> {
             let signature_index = match self
                 .attributes
@@ -847,16 +925,21 @@ mod method {
             Ok(Some(constant_pool.str(signature_index)?))
         }
 
+        /// Returns the method name.
         pub fn name(&self, constant_pool: &ConstantPool<'a>) -> Result<Cow<'a, str>> {
             constant_pool.str(self.name_index)
         }
 
+        /// Returns the method descriptor.
         pub fn descriptor(&self, constant_pool: &ConstantPool<'a>) -> Result<Cow<'a, str>> {
             constant_pool.str(self.descriptor_index)
         }
     }
 
     bitflags::bitflags! {
+        /// Access flags of a method.
+        ///
+        /// See [JVMS §4.6, Table 4.6-A](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.6).
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub struct MethodAccessFlags: u16 {
             const PUBLIC = 0x0001;
@@ -882,6 +965,11 @@ mod attribute {
         error::{Error, Result},
     };
 
+    /// An attribute of a class, field, method or `Code` block.
+    ///
+    /// Attributes this crate does not model are kept raw as [`AttributeInfo::Unknown`].
+    ///
+    /// See [JVMS §4.7](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7).
     #[derive(Debug)]
     pub enum AttributeInfo<'a> {
         SourceFile {
@@ -961,6 +1049,7 @@ mod attribute {
     }
 
     impl<'a> AttributeInfo<'a> {
+        /// Reads a `u16`-prefixed attribute table.
         pub fn try_read_all(
             constant_pool: &ConstantPool<'a>,
             cursor: &mut Cursor<'a>,
@@ -968,6 +1057,7 @@ mod attribute {
             cursor.repeat_by_u16(|cursor| Self::try_read(constant_pool, cursor))
         }
 
+        /// Reads one attribute, checking that its body matches the declared length.
         pub fn try_read(constant_pool: &ConstantPool<'a>, cursor: &mut Cursor<'a>) -> Result<Self> {
             let attribute_name_index = cursor.read_u16()?;
             let name = constant_pool.utf8(attribute_name_index)?;
@@ -989,6 +1079,7 @@ mod attribute {
             Ok(attribute)
         }
 
+        /// Reads the body of an attribute picked by its `name`.
         fn try_read_body(
             constant_pool: &ConstantPool<'a>,
             name: &[u8],
@@ -1124,6 +1215,9 @@ mod attribute {
         }
     }
 
+    /// One entry of a `Code` exception table.
+    ///
+    /// See [JVMS §4.7.3](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.3).
     #[derive(Debug)]
     pub struct ExceptionHandler {
         pub start_pc: u16,
@@ -1133,6 +1227,7 @@ mod attribute {
     }
 
     impl ExceptionHandler {
+        /// Reads one handler; `catch_type` of `0` means "catch anything".
         pub fn try_read(constant_pool: &ConstantPool<'_>, cursor: &mut Cursor<'_>) -> Result<Self> {
             let start_pc = cursor.read_u16()?;
             let end_pc = cursor.read_u16()?;
@@ -1152,6 +1247,9 @@ mod attribute {
         }
     }
 
+    /// One frame of a `StackMapTable` attribute.
+    ///
+    /// See [JVMS §4.7.4](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.4).
     #[derive(Debug)]
     pub enum StackMapFrame {
         Same {
@@ -1184,6 +1282,7 @@ mod attribute {
     }
 
     impl StackMapFrame {
+        /// Reads one frame, whose shape is encoded in its leading tag byte.
         pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
             let tag = cursor.read_u8()?;
 
@@ -1229,6 +1328,9 @@ mod attribute {
         }
     }
 
+    /// Type of a local variable or stack slot inside a stack map frame.
+    ///
+    /// See [JVMS §4.7.4](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.4).
     #[derive(Debug)]
     pub enum VerificationTypeInfo {
         Top,
@@ -1243,6 +1345,7 @@ mod attribute {
     }
 
     impl VerificationTypeInfo {
+        /// Reads a tag byte and the payload it implies.
         pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
             let info = match VerificationTypeTag::try_read(cursor)? {
                 VerificationTypeTag::Top => Self::Top,
@@ -1264,6 +1367,9 @@ mod attribute {
         }
     }
 
+    /// Tag byte identifying the kind of a [`VerificationTypeInfo`].
+    ///
+    /// See [JVMS §4.7.4](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.4).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[repr(u8)]
     pub enum VerificationTypeTag {
@@ -1300,11 +1406,15 @@ mod attribute {
     }
 
     impl VerificationTypeTag {
+        /// Reads and validates a tag byte.
         pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
             Self::try_from(cursor.read_u8()?)
         }
     }
 
+    /// One entry of an `InnerClasses` attribute.
+    ///
+    /// See [JVMS §4.7.6](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.6).
     #[derive(Debug)]
     pub struct InnerClass {
         pub inner_class_info_index: CpIndex,
@@ -1314,6 +1424,7 @@ mod attribute {
     }
 
     impl InnerClass {
+        /// Reads one entry; absent outer class and name are encoded as `0`.
         pub fn try_read(constant_pool: &ConstantPool<'_>, cursor: &mut Cursor<'_>) -> Result<Self> {
             let inner_class_info_index = cursor.read_u16()?;
             constant_pool.class_name_index(inner_class_info_index)?;
@@ -1340,6 +1451,9 @@ mod attribute {
     }
 
     bitflags::bitflags! {
+        /// Access flags of an inner class.
+        ///
+        /// See [JVMS §4.7.6, Table 4.7.6-A](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.6).
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub struct InnerClassAccessFlags: u16 {
             const PUBLIC = 0x0001;
@@ -1355,6 +1469,9 @@ mod attribute {
         }
     }
 
+    /// Mapping of a bytecode offset to a source line.
+    ///
+    /// See [JVMS §4.7.12](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.12).
     #[derive(Debug)]
     pub struct LineNumber {
         pub start_pc: u16,
@@ -1362,6 +1479,7 @@ mod attribute {
     }
 
     impl LineNumber {
+        /// Reads one entry.
         pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
             Ok(Self {
                 start_pc: cursor.read_u16()?,
@@ -1370,6 +1488,9 @@ mod attribute {
         }
     }
 
+    /// One entry of a `LocalVariableTable` attribute.
+    ///
+    /// See [JVMS §4.7.13](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.13).
     #[derive(Debug)]
     pub struct LocalVariable {
         pub start_pc: u16,
@@ -1380,6 +1501,7 @@ mod attribute {
     }
 
     impl LocalVariable {
+        /// Reads one entry, validating its name and descriptor.
         pub fn try_read(constant_pool: &ConstantPool<'_>, cursor: &mut Cursor<'_>) -> Result<Self> {
             let start_pc = cursor.read_u16()?;
             let length = cursor.read_u16()?;
@@ -1400,6 +1522,9 @@ mod attribute {
         }
     }
 
+    /// One entry of a `LocalVariableTypeTable` attribute.
+    ///
+    /// See [JVMS §4.7.14](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.14).
     #[derive(Debug)]
     pub struct LocalVariableType {
         pub start_pc: u16,
@@ -1410,6 +1535,7 @@ mod attribute {
     }
 
     impl LocalVariableType {
+        /// Reads one entry, validating its name and signature.
         pub fn try_read(constant_pool: &ConstantPool<'_>, cursor: &mut Cursor<'_>) -> Result<Self> {
             let start_pc = cursor.read_u16()?;
             let length = cursor.read_u16()?;
@@ -1430,6 +1556,9 @@ mod attribute {
         }
     }
 
+    /// A single annotation with its element values.
+    ///
+    /// See [JVMS §4.7.16](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.16).
     #[derive(Debug)]
     pub struct Annotation {
         pub type_index: CpIndex,
@@ -1437,6 +1566,7 @@ mod attribute {
     }
 
     impl Annotation {
+        /// Reads one annotation.
         pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
             Ok(Self {
                 type_index: cursor.read_u16()?,
@@ -1445,6 +1575,9 @@ mod attribute {
         }
     }
 
+    /// A named element of an annotation.
+    ///
+    /// See [JVMS §4.7.16](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.16).
     #[derive(Debug)]
     pub struct ElementValuePair {
         pub element_name_index: CpIndex,
@@ -1452,6 +1585,7 @@ mod attribute {
     }
 
     impl ElementValuePair {
+        /// Reads one name/value pair.
         pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
             Ok(Self {
                 element_name_index: cursor.read_u16()?,
@@ -1460,6 +1594,9 @@ mod attribute {
         }
     }
 
+    /// Value of an annotation element.
+    ///
+    /// See [JVMS §4.7.16.1](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.16.1).
     #[derive(Debug)]
     pub enum ElementValue {
         Const {
@@ -1482,6 +1619,7 @@ mod attribute {
     }
 
     impl ElementValue {
+        /// Reads a value, whose kind is given by its leading tag character.
         pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
             let tag = cursor.read_u8()?;
 
@@ -1510,6 +1648,9 @@ mod attribute {
         }
     }
 
+    /// An annotation attached to a use of a type.
+    ///
+    /// See [JVMS §4.7.20](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.20).
     #[derive(Debug)]
     pub struct TypeAnnotation {
         pub target: TypeAnnotationTarget,
@@ -1519,6 +1660,7 @@ mod attribute {
     }
 
     impl TypeAnnotation {
+        /// Reads one type annotation.
         pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
             Ok(Self {
                 target: TypeAnnotationTarget::try_read(cursor)?,
@@ -1529,6 +1671,9 @@ mod attribute {
         }
     }
 
+    /// What a [`TypeAnnotation`] is attached to.
+    ///
+    /// See [JVMS §4.7.20.1](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.20.1).
     #[derive(Debug)]
     pub enum TypeAnnotationTarget {
         TypeParameter {
@@ -1564,6 +1709,7 @@ mod attribute {
     }
 
     impl TypeAnnotationTarget {
+        /// Reads a target, whose shape is given by its leading target type byte.
         pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
             let target = match cursor.read_u8()? {
                 0x00 | 0x01 => Self::TypeParameter {
@@ -1603,6 +1749,9 @@ mod attribute {
         }
     }
 
+    /// Range of a local variable targeted by a type annotation.
+    ///
+    /// See [JVMS §4.7.20.1](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.20.1).
     #[derive(Debug)]
     pub struct LocalVarTarget {
         pub start_pc: u16,
@@ -1611,6 +1760,7 @@ mod attribute {
     }
 
     impl LocalVarTarget {
+        /// Reads one entry.
         pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
             Ok(Self {
                 start_pc: cursor.read_u16()?,
@@ -1620,12 +1770,16 @@ mod attribute {
         }
     }
 
+    /// Path from a type to the nested part an annotation applies to.
+    ///
+    /// See [JVMS §4.7.20.2](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.20.2).
     #[derive(Debug)]
     pub struct TypePath {
         pub path: Vec<TypePathEntry>,
     }
 
     impl TypePath {
+        /// Reads a `u8`-prefixed path.
         pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
             Ok(Self {
                 path: cursor.repeat_by_u8(TypePathEntry::try_read)?,
@@ -1633,6 +1787,9 @@ mod attribute {
         }
     }
 
+    /// One step of a [`TypePath`].
+    ///
+    /// See [JVMS §4.7.20.2, Table 4.7.20.2-A](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.20.2).
     #[derive(Debug)]
     pub struct TypePathEntry {
         pub type_path_kind: u8,
@@ -1640,6 +1797,7 @@ mod attribute {
     }
 
     impl TypePathEntry {
+        /// Reads one step.
         pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
             Ok(Self {
                 type_path_kind: cursor.read_u8()?,
@@ -1648,6 +1806,9 @@ mod attribute {
         }
     }
 
+    /// One entry of a `BootstrapMethods` attribute.
+    ///
+    /// See [JVMS §4.7.23](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.23).
     #[derive(Debug)]
     pub struct BootstrapMethod {
         pub bootstrap_method_ref: CpIndex,
@@ -1655,6 +1816,7 @@ mod attribute {
     }
 
     impl BootstrapMethod {
+        /// Reads one entry.
         pub fn try_read(cursor: &mut Cursor<'_>) -> Result<Self> {
             Ok(Self {
                 bootstrap_method_ref: cursor.read_u16()?,
@@ -1663,6 +1825,9 @@ mod attribute {
         }
     }
 
+    /// One entry of a `MethodParameters` attribute.
+    ///
+    /// See [JVMS §4.7.24](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.24).
     #[derive(Debug)]
     pub struct MethodParameter {
         pub name_index: Option<CpIndex>,
@@ -1670,6 +1835,7 @@ mod attribute {
     }
 
     impl MethodParameter {
+        /// Reads one entry; an unnamed parameter has a name index of `0`.
         pub fn try_read(constant_pool: &ConstantPool<'_>, cursor: &mut Cursor<'_>) -> Result<Self> {
             let name_index = cursor.read_optional_index()?;
             if let Some(name_index) = name_index {
@@ -1684,6 +1850,9 @@ mod attribute {
     }
 
     bitflags::bitflags! {
+        /// Access flags of a method parameter.
+        ///
+        /// See [JVMS §4.7.24](https://docs.oracle.com/javase/specs/jvms/se8/html/jvms-4.html#jvms-4.7.24).
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub struct MethodParameterAccessFlags: u16 {
             const FINAL = 0x0010;
