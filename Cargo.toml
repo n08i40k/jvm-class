@@ -2,6 +2,16 @@
 name = "jvm-class"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+authors = ["n08i40k <nhomcencko1@gmail.com>"]
+description = "Zero-copy parser for JVM class files (Java 1.1 - 8, major versions 45-52)"
+documentation = "https://docs.rs/jvm-class"
+repository = "https://github.com/n08i40k/jvm-class"
+homepage = "https://github.com/n08i40k/jvm-class"
+readme = "README.md"
+license = "MIT"
+keywords = ["jvm", "java", "class", "bytecode", "parser"]
+categories = ["parser-implementations", "encoding", "development-tools"]
 
 [dependencies]
 bitflags = "2.13.1"
